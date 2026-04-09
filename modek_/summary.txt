@@ -1,0 +1,135 @@
+---
+
+# Modek — A Real-Time Finger Flick Gesture System for Accessible Smart Home Control
+
+## Project Summary
+
+### Background and Motivation
+
+Modek was built to solve a practical accessibility problem: giving people who have limited mobility, speech impairments, or fine motor difficulties a reliable, low-cost way to control everyday smart home devices. Existing solutions — voice assistants, touchscreens, dedicated accessibility hardware — each carry significant trade-offs. They either require clear speech, precise physical contact, expensive proprietary equipment, or complex setup. Modek sidesteps all of this by building on something far more natural: the instinctive motion of flicking a finger.
+
+The core insight driving the project is that a standard webcam, combined with modern hand-tracking AI and careful signal processing, is sufficient to distinguish intentional finger flicks from normal hand tremor — even for users with motor impairments whose hands are not perfectly steady.
+
+---
+
+### System Architecture
+
+Modek is structured as a three-layer distributed system:
+
+**Layer 1 — Service 1 (Capture Machine)**
+Running on a laptop with a webcam, Service 1 uses OpenCV to capture video frames and feeds them into Google's MediaPipe Hands model. MediaPipe extracts 21 three-dimensional hand landmark coordinates per frame — representing the wrist, finger joints, and fingertips. Critically, only these lightweight landmark coordinates (~1.5KB per frame) are transmitted over the network, not raw video frames (~300KB). This design decision keeps the WebSocket stream fast and efficient even on a mobile hotspot.
+
+Service 1 also hosts a PyQt6 desktop UI that displays the live webcam feed with finger overlays, walks the user through the calibration phases with countdown timers, and provides real-time finger activity progress bars.
+
+**Layer 2 — Service 2 (Analysis Machine)**
+Service 2 hosts a WebSocket server and receives the landmark stream from Service 1. All the computationally intensive gesture recognition runs here. It drives a PyQt6 demo UI showing triggered commands, a command timeline feed, progress bars, and system statistics. Once a gesture is confirmed, Service 2 dispatches the corresponding command to an Arduino board over USB serial or WiFi HTTP.
+
+**Layer 3 — Arduino Hardware**
+An Arduino Uno (USB serial) or Arduino Uno R4 WiFi (HTTP) receives short command strings like `LIGHT_ON` or `FAN_OFF` and drives physical hardware — six LEDs and a buzzer mapped to five home appliances: Light, Fan, Alarm, AC, and TV. The R4 WiFi variant additionally displays the last received command on its built-in 12×8 LED matrix.
+
+---
+
+### Signal Processing Pipeline
+
+The most technically sophisticated part of Modek is its four-stage signal processing pipeline, which runs on every incoming frame inside Service 2's `Processor` class.
+
+**Stage 1 — Noise Floor Clamping**
+MediaPipe's depth estimation from a single RGB camera introduces micro-jitter — small, spurious fluctuations in landmark positions. Any finger displacement below 12.5 pixels from the wrist is clamped to the calibrated resting baseline, preventing these depth hallucinations from generating false velocity spikes.
+
+**Stage 2 — One Euro Filter**
+Each finger unit runs an independent One Euro Filter (Géry et al., 2012) on both its position and velocity streams. This adaptive low-pass filter automatically raises its cutoff frequency during fast movement (preserving the sharp edge of a genuine flick) and lowers it during slow movement (suppressing tremor). Two separate filter instances per finger are used — one tuned for tight position smoothing (min_cutoff=0.1, beta=0.01) and one for responsive velocity tracking (min_cutoff=2.0, beta=0.0).
+
+**Stage 3 — Per-Finger Finite State Machine (FSM)**
+Each of the three gesture units — Index, Middle, and Ring/Pinky — runs an independent four-state FSM: IDLE → RISING → DWELL → FIRE.
+
+- **IDLE → RISING:** Triggered when filtered velocity exceeds the user's personalised `vel_threshold` (set during calibration).
+- **RISING → DWELL:** Triggered when velocity drops to 50% or below of the peak velocity observed during that flick, indicating the finger has reached its apex.
+- **DWELL → FIRE:** Requires three simultaneous conditions: the finger's position must remain within `peak_pos_tol_px` of its latched peak, the dwell must hold for at least 200ms, and the last 5 frames must show positional spread under 10px. Only when all three are satisfied does the FSM fire a command — exactly once per flick.
+- **Abort paths:** A frame-to-frame positional jump exceeding 10px (landmark instability) or position drift away from the peak resets the FSM to IDLE without firing.
+
+The dwell confirmation is particularly important for accessibility users whose tremor might produce a fast velocity spike without a genuine intentional flick underneath it.
+
+**Stage 4 — Winner-Takes-All (WTA) Isolation**
+When multiple fingers move simultaneously (which is anatomically common due to flexion synergy), WTA prevents crosstalk. Only finger units whose displacement is at least 40% of the dominant finger's displacement are considered active. The rest are gated out entirely. Once a unit enters DWELL state, it is locked as the winner for the duration of the confirmation window, preventing another finger from stealing the active slot mid-gesture.
+
+Ring and Pinky fingers are merged into a single `ring_pinky` unit because most users cannot move them independently — their maximum displacement and velocity are tracked together as one gesture unit.
+
+---
+
+### Calibration System
+
+Because every user has a different hand size, motor range, and natural flick speed, Modek cannot use fixed detection thresholds. Instead, it runs a two-phase personalised calibration at the start of every session, automatically triggered when the user clicks Start on Service 1.
+
+**Phase 1 — Resting (3 seconds):** The user holds their hand still. Service 2 records ~90 samples of filtered finger displacement and computes the mean as `resting_anchor` — the personal zero point for all subsequent measurements.
+
+**Phase 2 — Flick (3 seconds):** The user flicks their fingers hard and fast. Service 2 records peak displacements and peak velocities. From these, it computes:
+- `vel_threshold` = 30% of peak flick velocity (the FSM trigger level)
+- `max_flick` = maximum displacement reached (progress bar scale)
+- `peak_pos_tol_px` = 15% of the flick range (DWELL position window)
+
+If peak velocity is too low to be reliable (below 1.0 px/s), the system falls back to a geometric estimate: `span / 0.15 × 0.30`, treating the flick as a 150ms motion. Calibration can be manually re-run at any time via a button on Service 2 without restarting the system.
+
+---
+
+### Gesture Layer System
+
+Modek supports two command layers, switchable at runtime:
+
+| Gesture | Normal Layer | Advanced Layer (Pinch ON) |
+|---|---|---|
+| Index flick | Light (toggle ON/OFF) | — (disabled) |
+| Middle flick | Fan (toggle ON/OFF) | AC (toggle ON/OFF) |
+| Ring/Pinky flick | Alarm (3s trigger) | TV (toggle ON/OFF) |
+| Thumb + Index pinch | → Switch to Advanced | → Switch to Normal |
+
+The pinch layer is activated by bringing the thumb tip (landmark 4) within a normalised distance of 0.222 of the index tip (landmark 8), measured relative to the wrist-to-middle-MCP hand size to be scale-invariant. Five consecutive frames of pinch are required to switch layers in either direction, preventing accidental transitions on borderline distances.
+
+When the Advanced layer is active, the Index FSM is frozen (since the thumb is mechanically occupying it for the pinch), and WTA only evaluates the Middle and Ring/Pinky units.
+
+---
+
+### Arduino Integration
+
+Service 2 abstracts hardware communication behind a unified `ArduinoClient` interface with three implementations:
+
+- **NullClient** — UI-only mode, no hardware needed
+- **SerialClient** — writes newline-terminated command strings over USB serial at 9600 baud to an Arduino Uno
+- **WiFiClient** — sends HTTP POST requests to `/command` on an Arduino Uno R4 WiFi's built-in web server
+
+Toggle state (ON/OFF) for Light, Fan, AC, and TV is tracked entirely in Python — the Arduino sketch is stateless with respect to toggle logic. Each `send()` call resolves the current state, flips it, and sends the appropriate string (`LIGHT_ON` or `LIGHT_OFF`). Alarm has no toggle — it always fires a 3-second buzzer and LED pattern on the Arduino side. If the configured hardware is unreachable at startup, the system automatically falls back to NullClient and continues running with UI-only output.
+
+---
+
+### Technology Stack
+
+| Component | Technology |
+|---|---|
+| Hand landmark detection | MediaPipe Hands |
+| Video capture and overlay | OpenCV |
+| Desktop UI (both services) | PyQt6 |
+| Service-to-service communication | WebSockets (`websockets` library) |
+| Numerical processing | NumPy |
+| Arduino USB serial | pyserial |
+| Arduino WiFi HTTP | httpx |
+| Configuration management | python-dotenv |
+| Package management | uv |
+| Testing | pytest (58 tests) |
+| Linting and formatting | Ruff |
+
+---
+
+### Testing and Code Quality
+
+The project ships with 58 automated tests across two test files. `test_analysis.py` (38 tests) covers the OneEuroFilter, FingerUnit FSM transitions, WTA isolation logic, Processor helper methods, calibration computation, pinch layer switching, and progress bar clamping. `test_arduino_client.py` (20 tests) covers toggle state tracking, command resolution, fallback behaviour when hardware is unreachable, and both serial and WiFi transport paths. The full test suite passes with `uv run pytest tests/ -v`. The codebase is also enforced clean under `ruff check` with no warnings.
+
+---
+
+### Deployment Modes
+
+Modek supports two deployment configurations. In **single-machine mode**, both services run on the same laptop using `127.0.0.1` as the WebSocket host — useful for development and demos. In **two-machine mode**, Service 1 runs on the user-facing laptop with the webcam while Service 2 runs on a second machine on the same WiFi network — the architecture originally designed for this setup, which also enables the Arduino to be co-located with the hardware being controlled.
+
+---
+
+### Future Scope
+
+Several natural extensions follow from the current architecture. The WebSocket data format and Arduino command interface are already clean enough to support integration with real smart home protocols such as MQTT or Matter, replacing the Arduino with a direct broker connection to commercial smart home hubs. The gesture vocabulary could be expanded by adding more finger units or recognising gesture sequences (e.g., double flick) for a richer command set. The calibration system could be made persistent — saving a user's calibration profile to disk so it does not need to be repeated every session. On the signal processing side, the One Euro Filter parameters and WTA isolation index could be made user-tunable via the UI, giving power users finer control over sensitivity. Finally, the system could be ported to run on a single-board computer (e.g., Raspberry Pi 5) to make it a standalone, always-on accessibility device without requiring a laptop.
